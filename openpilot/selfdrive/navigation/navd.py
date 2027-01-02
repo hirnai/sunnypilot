@@ -12,12 +12,12 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, cumulative_distance, local_meters
+from openpilot.selfdrive.navigation.route_cache import save_route
 from openpilot.selfdrive.navigation.route_profile import parse_mapbox_route, parse_maxspeed_annotation, route_id
 
 REROUTE_DISTANCE = 25
 MANEUVER_TRANSITION_THRESHOLD = 10
 REROUTE_COUNTER_MIN = 3
-ROUTE_RESEND_PERIOD = 10  # updates (seconds); a restarted mapsd gets the route within this
 RECOMPUTE_HOLD = 10  # updates (seconds) between route requests
 
 
@@ -46,6 +46,8 @@ class RouteEngine:
 
     self.nav_destination = None
     self.step_idx = None
+    self.route_id = ""
+    self.route_length = 0.0
     self.route = None
     self.route_geometry = None  # an (n, 2) array of (longitude, latitude) per step
     self.route_speed_limits = None  # optional Mapbox maxspeed annotation metadata
@@ -65,14 +67,13 @@ class RouteEngine:
     if source is not None:
       gps = self.sm[source]
       self.last_position, self.last_bearing = (gps.longitude, gps.latitude), gps.bearingDeg
-    route = self.route
+    previous_id = self.route_id
     try:
       self.recompute_route(gps_ok=source is not None)
       self.send_instruction()
     except Exception:
       cloudlog.exception("navd.failed_to_compute")
-    # mapsd dedupes repeats, so a periodic resend is how a restarted mapsd gets the route
-    if self.route is not route or self.sm.frame % ROUTE_RESEND_PERIOD == 0:
+    if self.route_id != previous_id:
       self.send_route()
 
   def recompute_route(self, gps_ok: bool):
@@ -134,6 +135,14 @@ class RouteEngine:
 
       parsed = parse_mapbox_route(resp.json())
       if parsed is not None:
+        new_id = route_id(parsed.coordinates)
+        if new_id != self.route_id:
+          try:
+            save_route(parsed.coordinates)
+          except OSError:
+            cloudlog.exception("navd.snapshot_failed")
+        self.route_id = new_id
+        self.route_length = float(cumulative_distance(parsed.coordinates)[-1])
         self.route = parsed.steps
         self.route_geometry = parsed.step_geometry
         self.step_idx = 0
@@ -184,6 +193,8 @@ class RouteEngine:
       return
 
     assert self.route is not None and self.route_geometry is not None and self.last_position is not None
+    msg.navInstruction.routeId = self.route_id
+    msg.navInstruction.routeLength = self.route_length
     step = self.route[self.step_idx]
     along_geometry, _ = along_path(self.route_geometry[self.step_idx], self.last_position)
     distance_to_maneuver_along_geometry = step['distance'] - along_geometry
@@ -221,13 +232,21 @@ class RouteEngine:
   def send_route(self):
     coords = np.concatenate(self.route_geometry) if self.route_geometry is not None else np.empty((0, 2))
     msg = messaging.new_message('navRoute', valid=True)
+    msg.navRoute.routeId = self.route_id
     msg.navRoute.coordinates = [{'longitude': lon, 'latitude': lat} for lon, lat in coords.tolist()]
     self.pm.send('navRoute', msg)
 
   def clear_route(self):
+    if self.route_id:
+      try:
+        save_route(None)
+      except OSError:
+        cloudlog.exception("navd.snapshot_clear_failed")
     if self.route_speed_limits is not None:
       self.route_speed_limits = None
       self._publish_speed_limit_metadata()
+    self.route_id = ""
+    self.route_length = 0.0
     self.route = None
     self.route_geometry = None
     self.step_idx = None

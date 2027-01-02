@@ -2457,6 +2457,8 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+  routeId @13 :Text;
+  routeLength @14 :Float32; # m
 
   struct Lane {
     directions @0 :List(Direction);
@@ -2486,6 +2488,7 @@ struct NavInstruction {
 }
 
 struct NavRoute {
+  routeId @1 :Text;
   coordinates @0 :List(Coordinate);
 
   struct Coordinate {

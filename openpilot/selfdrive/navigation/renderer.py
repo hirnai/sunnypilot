@@ -134,6 +134,29 @@ def draw_vehicle(image: np.ndarray):
   draw_segments(image, arrow, np.roll(arrow, -1, axis=0), ARROW_OUTLINE / 2, 0, overlay=True)
 
 
+class RouteOverlay:
+  """Cull distant blocks before projecting a route. Keep nearby loops and crossings."""
+  BLOCK_SIZE = 128
+
+  def __init__(self, route: np.ndarray):
+    self.points = mercator(route)
+    starts = np.arange(0, len(route) - 1, self.BLOCK_SIZE)
+    self.low = np.minimum.reduceat(np.minimum(self.points[:-1], self.points[1:]), starts, axis=0)
+    self.high = np.maximum.reduceat(np.maximum(self.points[:-1], self.points[1:]), starts, axis=0)
+
+  def draw(self, image, longitude, latitude, bearing):
+    x, y = mercator(np.array([[longitude, latitude]]))[0]
+    radius = (SIZE / math.sqrt(2) + FORWARD_OFFSET + 16) / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
+    # A block crossing the antimeridian can span almost the full normalized x range.
+    dx = np.abs(((self.low[:, 0] + self.high[:, 0]) / 2 - x + 0.5) % 1 - 0.5)
+    width = self.high[:, 0] - self.low[:, 0]
+    visible = ((dx <= radius + width / 2) | (width > 0.5)) & (self.low[:, 1] <= y + radius) & (self.high[:, 1] >= y - radius)
+    for block in np.flatnonzero(visible):
+      start = block * self.BLOCK_SIZE
+      pixels = project(self.points[start:start + self.BLOCK_SIZE + 1], longitude, latitude, bearing)
+      draw_segments(image, pixels[:-1], pixels[1:], ROUTE_WIDTH / 2, ROUTE_INTENSITY, overlay=True)
+
+
 class MapRenderer:
   def __init__(self, archive: PMTiles):
     self.archive = archive
@@ -161,11 +184,11 @@ class MapRenderer:
       caps.append(ends_of_line)
     return np.concatenate(starts), np.concatenate(ends), np.concatenate(styles), np.concatenate(levels), np.concatenate(caps)
 
-  def view_tiles(self, longitude: float, latitude: float) -> list[tuple[int, int]]:
+  def view_tiles(self, longitude: float, latitude: float, margin_m: float = 0.0) -> list[tuple[int, int]]:
     """Tiles covering the view at a point for every heading."""
     origin = mercator(np.array([[longitude, latitude]]))[0]
     # A bounding circle includes all headings, forward offset and road stroke widths.
-    radius = (SIZE / math.sqrt(2) + FORWARD_OFFSET + 16) / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
+    radius = (SIZE / math.sqrt(2) + FORWARD_OFFSET + 16 + margin_m) / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
     count = 1 << self.zoom
     low = np.floor((origin - radius) * count).astype(int)
     high = np.floor((origin + radius) * count).astype(int)
@@ -180,16 +203,18 @@ class MapRenderer:
   def prefetch(self, route: np.ndarray):
     self.archive.prefetch((self.zoom, x, y) for x, y in self.route_tiles(route))
 
-  def prefetch_view(self, longitude: float, latitude: float) -> set[tuple[int, int]]:
-    """Fetch only the tiles needed for the current frame, leaving future route tiles lazy."""
-    tiles = set(self.view_tiles(longitude, latitude))
+  def prepare_view(self, longitude: float, latitude: float, margin_m: float) -> dict:
+    """Decode on the archive worker. The render thread only reads completed snapshots."""
+    tiles = self.view_tiles(longitude, latitude, margin_m)
     self.archive.prefetch((self.zoom, x, y) for x, y in tiles)
-    return tiles
+    return {tile: self.roads(*tile) for tile in tiles}
 
-  def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray) -> tuple[np.ndarray, bool]:
+  def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray | RouteOverlay,
+             prepared: dict | None = None) -> tuple[np.ndarray, bool]:
     """The map image at a position and bearing, and whether every tile was present with a road near the ego."""
     image = np.full((SIZE, SIZE), BACKGROUND, dtype=np.uint8)
-    loaded = [self.roads(x, y) for x, y in self.view_tiles(longitude, latitude)]
+    visible = self.view_tiles(longitude, latitude)
+    loaded = [prepared[tile] if prepared is not None else self.roads(*tile) for tile in visible]
     tiles = [tile for tile in loaded if tile is not None]
     # The training renderer's latitude-dependent style zoom: the web mercator zoom with one meter per pixel
     # at this latitude, under the 512-pixel tile convention. Tile zoom and style zoom are independent.
@@ -208,7 +233,7 @@ class MapRenderer:
           draw_segments(image, starts[chosen], ends[chosen], (widths[chosen] + CUT_WIDTH) / 2, BACKGROUND,
                         overlay=True, caps=~caps[chosen])
         draw_segments(image, starts[chosen], ends[chosen], widths[chosen] / 2, ROAD_INTENSITY)
-    pixels = project(mercator(route), longitude, latitude, bearing)
-    draw_segments(image, pixels[:-1], pixels[1:], ROUTE_WIDTH / 2, ROUTE_INTENSITY, overlay=True)
+    overlay = route if isinstance(route, RouteOverlay) else RouteOverlay(route)
+    overlay.draw(image, longitude, latitude, bearing)
     draw_vehicle(image)
     return image, len(tiles) == len(loaded) and road_distance <= MAX_ROAD_DISTANCE

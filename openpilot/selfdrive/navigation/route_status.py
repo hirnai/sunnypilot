@@ -72,10 +72,17 @@ class RouteStatusTracker:
     except (IndexError, TypeError, ValueError):
       return 0.0
 
+  def update_from_messages(self, destination, sm, now: float) -> RouteStatus:
+    valid = sm.valid.get("navInstruction", False) and sm.alive.get("navInstruction", False)
+    msg = sm["navInstruction"] if valid else None
+    key = (msg.routeId,) if msg and msg.routeId else None
+    return self._update(destination, key, msg.routeLength if key else 0.0, valid, now)
+
   def update(self, destination: dict | None, route_coordinates, instruction_valid: bool, now: float) -> RouteStatus:
+    return self._update(destination, self._route_key_of(route_coordinates), self._route_distance(route_coordinates), instruction_valid, now)
+
+  def _update(self, destination, route_key, distance, instruction_valid, now):
     destination_key = self._key(destination)
-    route_key = self._route_key_of(route_coordinates)
-    distance = self._route_distance(route_coordinates)
 
     if destination_key is None:
       self._destination = self._requested_at = self._active_route_key = self._recomputed_at = None

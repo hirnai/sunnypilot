@@ -54,8 +54,11 @@ class RouteTracker:
               search_ahead_m: float | None = None) -> float | None:
     """Advance to the nearest spot on the route within the window ahead of the previous progress."""
     ahead_m = PROJECTION_WINDOW[1] if search_ahead_m is None else max(PROJECTION_WINDOW[1], float(search_ahead_m))
-    near = np.flatnonzero((self.distance[1:] >= self.progress + PROJECTION_WINDOW[0]) & (self.distance[:-1] <= self.progress + ahead_m))
-    if not len(near):  # only before the first fix, when the progress is still -inf
+    if np.isfinite(self.progress):
+      first = self.distance[1:].searchsorted(self.progress + PROJECTION_WINDOW[0])
+      stop = self.distance[:-1].searchsorted(self.progress + ahead_m, side="right")
+      near = np.arange(first, stop)
+    else:
       near = np.arange(len(self.path) - 1)
     point = local_meters([longitude, latitude], self.route[0])
     starts, ends = self.path[near], self.path[near + 1]

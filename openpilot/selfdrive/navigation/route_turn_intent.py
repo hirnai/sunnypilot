@@ -216,11 +216,13 @@ class RouteTurnIntent:
   def update_from_submaster(self, sm, now: float | None = None, base_desire: int = 0) -> RouteTurnHint:
     """Update from an openpilot SubMaster (or a test double with the same fields)."""
     now = time.monotonic() if now is None else now
-    if self._current_route_id is None or sm.updated.get("navRoute", False):
+    instruction = sm["navInstruction"]
+    if hasattr(instruction, "routeId"):
+      self._current_route_id = instruction.routeId or None
+    elif self._current_route_id is None or sm.updated.get("navRoute", False):
       has_route = bool(sm.seen.get("navRoute", False) and sm.valid.get("navRoute", False))
       self._current_route_id = nav_route_id(sm["navRoute"]) if has_route else None
 
-    instruction = sm["navInstruction"]
     return self.update(
       now=now,
       received_at=sm.recv_time.get("navInstruction", 0.0),

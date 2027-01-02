@@ -317,3 +317,23 @@ def test_controller_does_not_use_annotations_for_a_different_route():
   target = wait_for_target(controller, gps, 5.0, 20.0)
   assert target.active
   assert target.posted_available is False
+
+
+def test_curvature_preserves_short_route_lengths():
+  for n in range(2, 24):
+    distances = np.arange(n) * 4.0
+    coordinates = np.column_stack((distances / 111195, np.zeros(n)))
+    np.testing.assert_array_equal(compute_curvature(coordinates, distances), np.zeros(n))
+
+
+def test_heartbeat_keeps_existing_profile_without_rebuild():
+  from openpilot.sunnypilot.selfdrive.controls.lib.route_speed import RouteSpeedController
+
+  controller = RouteSpeedController(NoParams())
+  gps = (0.0, 0.0)
+  controller.update([gps, (0.0, 0.01)], True, gps, 10.0, 22.0)
+  assert wait_for_target(controller, gps, 10.0, 22.0).active
+  profile = controller.profile
+  controller._last_route_update -= 31
+  assert controller.update(None, False, gps, 10.0, 22.0, heartbeat=True).active
+  assert controller.profile is profile and controller._profile_future is None

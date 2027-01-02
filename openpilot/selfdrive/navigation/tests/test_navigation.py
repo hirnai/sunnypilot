@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future, wait
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,11 +18,13 @@ import requests
 import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.navigation.mapsd import MapsD
-from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, set_banner
+from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, RouteEngine, set_banner
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
+from openpilot.selfdrive.navigation.renderer import ROUTE_INTENSITY, ROUTE_WIDTH, RouteOverlay
 from openpilot.selfdrive.navigation.route import RouteTracker
 from openpilot.selfdrive.navigation.route_profile import route_id
+from openpilot.selfdrive.navigation.route_cache import route_update, save_route
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_roads
 
@@ -156,15 +159,35 @@ class TileServerCase(unittest.TestCase):
     self.enterContext(patch('openpilot.selfdrive.navigation.tiles.Paths.comma_home', return_value=self.directory.name))
 
 
+class TestMapPrefetch(unittest.TestCase):
+  def test_pending_prefetch_keeps_current_view(self):
+    maps = MapsD()
+    self.addCleanup(maps.close)
+    maps.tracker = MagicMock()
+    maps.tracker.snap.return_value = (0, 0, 0)
+    maps.renderer = MagicMock()
+    maps.renderer.view_tiles.return_value = [(1, 2)]
+    maps.renderer.render.return_value = (np.ones((SIZE, SIZE), dtype=np.uint8), True)
+    maps.prepared = {(1, 2): object()}
+    maps.prefetch_future = Future()
+    sm = MagicMock(updated={}, logMonoTime={"gpsLocation": 123})
+    with patch("openpilot.selfdrive.navigation.mapsd.latest_gps_source", return_value="gpsLocation"):
+      self.assertEqual(maps.update(sm)[1], 123)
+      maps.renderer.view_tiles.return_value = [(2, 2)]
+      self.assertEqual(maps.update(sm)[1], 0)
+    maps.prefetch_future.set_result((maps.renderer, maps.prepared))
+
+
 class TestEndToEnd(TileServerCase):
   def test_navd_to_map_frames(self):
     """navd routes a destination over messaging; mapsd fetches tiles over HTTP and renders map frames."""
+    self.enterContext(patch("openpilot.selfdrive.navigation.route_cache.Paths.shm_path", return_value=self.directory.name))
     destination = {'latitude': 0.01, 'longitude': 0}
     self.enterContext(patch('requests.get', return_value=mapbox_response([
       {'geometry': {'coordinates': [[0, -0.01], [0, 0.01]]}, 'distance': 2224, 'duration': 100, 'bannerInstructions': []}])))
     with OpenpilotPrefix():
       pm = messaging.PubMaster(['navInstruction', 'navRoute', 'gpsLocationExternal'])
-      sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute'])
+      sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute', 'navInstruction'])
       values = {'NavDestination': dict(destination)}
       navd = route_engine(messaging.SubMaster(['gpsLocation', 'gpsLocationExternal']), pm, values)
       mapsd = MapsD()
@@ -176,7 +199,11 @@ class TestEndToEnd(TileServerCase):
         pm.send('gpsLocationExternal', gps)
         navd.update()
         sm.update(0)
-        return mapsd.update(sm)
+        result = mapsd.update(sm)
+        if mapsd.prefetch_future is not None:
+          wait([mapsd.prefetch_future], timeout=3)
+          result = mapsd.update(sm)
+        return result
 
       image, timestamp = frame()
       # The route is centered over the white road, with the ego arrow three quarters down.
@@ -200,6 +227,8 @@ class TestEndToEnd(TileServerCase):
       self.assertTrue(all(b'secret' not in p.read_bytes() for p in self.cache.iterdir()))
       # The archive is replaced on the server and the cache evicted: the next fetch fails, the map goes black,
       # and after a delay a fresh reader starts over on the new version.
+      mapsd.prepared.clear()
+      mapsd.renderer.roads.cache_clear()
       self.server.etag = '"new-version"'
       for cached in self.cache.iterdir():
         cached.unlink()
@@ -259,6 +288,8 @@ class TestRemoteTiles(TileServerCase):
 
 class TestRouteEngine(unittest.TestCase):
   def setUp(self):
+    directory = self.enterContext(tempfile.TemporaryDirectory())
+    self.enterContext(patch("openpilot.selfdrive.navigation.route_cache.Paths.shm_path", return_value=directory))
     self.pm = MagicMock()
     self.values = {'NavDestination': {'latitude': 0, 'longitude': 0.002}, 'LanguageSetting': 'main_en'}
     self.sm = MagicMock()
@@ -322,16 +353,34 @@ class TestRouteEngine(unittest.TestCase):
       set_banner(instruction, banners, distance)
       self.assertEqual((instruction.maneuverPrimaryText, instruction.maneuverSecondaryText, instruction.showFull), expected)
 
-  def test_route_sent_on_change_and_periodically(self):
+  def test_route_sent_only_on_change(self):
     sent = lambda: sum(call.args[0] == 'navRoute' for call in self.pm.send.call_args_list)  # noqa: E731
     self.sm.frame = 1
     with patch('requests.get', return_value=self.response):
       self.engine.update()  # the route to a new destination is sent once
       self.engine.update()
     self.assertEqual(sent(), 1)
-    self.sm.frame = ROUTE_RESEND_PERIOD  # and again periodically, for a mapsd that started after it
-    self.engine.update()
-    self.assertEqual(sent(), 2)
+    for self.sm.frame in range(2, 32):
+      self.engine.update()
+    self.assertEqual(sent(), 1)
+    self.assertEqual(self.last_message('navInstruction').navInstruction.routeId, self.last_message('navRoute').navRoute.routeId)
+
+  def test_snapshot_recovery_and_clear(self):
+    self.load_route()
+    self.engine.send_instruction()
+    instruction = self.last_message("navInstruction").navInstruction
+    sm = MagicMock(updated={"navInstruction": True}, valid={"navInstruction": True})
+    sm.__getitem__.return_value = instruction
+    changed, request = route_update(sm, None)
+    self.assertTrue(changed)
+    points = request.load().route
+    self.assertEqual(route_id(points), instruction.routeId)
+    with patch("openpilot.selfdrive.navigation.route_cache.snapshot_path", side_effect=AssertionError):
+      self.assertEqual(route_update(sm, instruction.routeId), (False, None))
+    save_route(points[::-1])
+    self.assertIsNone(route_update(sm, None)[1].load())
+    sm.valid["navInstruction"] = False
+    self.assertEqual(route_update(sm, instruction.routeId), (True, None))
 
   def test_maneuvers_and_rerouting(self):
     self.load_route()
@@ -416,6 +465,18 @@ class TestTiles(unittest.TestCase):
 
 
 class TestRendering(unittest.TestCase):
+  def test_route_overlay_matches_full_projection(self):
+    # Both legs cross the view, with an off-screen turnaround and block boundaries.
+    leg = np.column_stack((np.linspace(-0.02, 0.02, 513), np.zeros(513)))
+    route = np.vstack((leg, leg[::-1] + [0, 0.0005]))
+    for pose in [(0, 0, 90), (-0.01, 0, 17), (0.02, 0, 0)]:
+      expected = np.zeros((SIZE, SIZE), dtype=np.uint8)
+      pixels = project(mercator(route), *pose)
+      draw_segments(expected, pixels[:-1], pixels[1:], ROUTE_WIDTH / 2, ROUTE_INTENSITY, overlay=True)
+      actual = np.zeros_like(expected)
+      RouteOverlay(route).draw(actual, *pose)
+      np.testing.assert_array_equal(actual, expected)
+
   def test_projection(self):
     # At the equator, 64m ahead is the image center and the car is 64px below it, at 1m per pixel.
     points = mercator(np.array([[0, 0], [0, 64 * METER], [64 * METER, 0]]))

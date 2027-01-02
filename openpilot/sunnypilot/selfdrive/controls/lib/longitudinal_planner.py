@@ -14,6 +14,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.navigation.route_cache import route_update
 from openpilot.selfdrive.navigation.route_profile import osm_from_live_map_data
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.route_speed import RouteSpeedController, RouteSpeedTarget
@@ -116,29 +117,15 @@ class LongitudinalPlannerSP:
     return osm_from_live_map_data(map_data, ages, gps_ages)
 
   def _update_route_speed_target(self, sm: messaging.SubMaster, v_ego: float, v_cruise: float) -> RouteSpeedTarget:
-    updated = getattr(sm, "updated", None)
-    route_updated = bool(isinstance(updated, dict) and updated.get("navRoute"))
-    alive = getattr(sm, "alive", None)
-    route_alive = isinstance(alive, dict) and alive.get("navRoute", False)
-    if not route_alive:
-      target = RouteSpeedTarget(False, status="route unavailable", profile=self.route_speed.profile)
-      self.route_speed_target = target
-      return target
-    nav_route = None
-    if route_updated:
-      try:
-        message = sm["navRoute"]
-      except (KeyError, TypeError):
-        message = None
-      if message is not None and getattr(sm, "valid", {}).get("navRoute", False):
-        nav_route = [(float(c.longitude), float(c.latitude)) for c in message.coordinates]
-      else:
-        nav_route = []
-
+    if not sm.alive.get("navRoute", False):
+      self.route_speed_target = RouteSpeedTarget(False, status="route unavailable", profile=self.route_speed.profile)
+      return self.route_speed_target
+    route_updated, nav_route = route_update(sm, self.route_speed.route_id)
+    heartbeat = sm.updated.get("navInstruction", False) and sm.valid.get("navInstruction", False)
     resolver_speed = self.resolver.speed_limit_final if self.resolver.speed_limit_valid else None
     target = self.route_speed.update(nav_route, route_updated, self._route_gps(sm), v_ego, v_cruise,
                                      self._route_osm(sm), resolver_speed,
-                                     self.resolver.source == SpeedLimitSource.car, self.sla.is_active)
+                                     self.resolver.source == SpeedLimitSource.car, self.sla.is_active, heartbeat=heartbeat)
     self.route_speed_target = target
     return target
 

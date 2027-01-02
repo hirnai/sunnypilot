@@ -18,6 +18,7 @@ from openpilot.common.constants import CV
 from openpilot.common.params import UnknownKeyName
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.route import PROJECTION_WINDOW, RouteTracker
+from openpilot.selfdrive.navigation.route_cache import RouteRequest
 from openpilot.selfdrive.navigation.route_profile import (
   MAPBOX_SOURCE, ROUTE_MAX_DECEL_MS2, ROUTE_MATCH_MAX_LATERAL_M, MapboxMaxSpeed, OsmLiveLimit,
   RouteSpeedProfile, associate_posted_limits, build_route_speed_profile, route_id,
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
   from openpilot.common.params import Params
 
 ROUTE_REBUILD_CRUISE_DELTA_MS = 0.25
-ROUTE_STALE_S = 30.0  # navd resends every 10 s; a much older route must not keep capping speed
+ROUTE_STALE_S = 30.0  # expire if navInstruction heartbeats stop
 ROUTE_SETTINGS_REFRESH_S = 0.5
 ROUTE_ANNOTATION_REFRESH_S = 1.0
 ROUTE_PROFILE_RETRY_S = 10.0
@@ -47,20 +48,26 @@ ROUTE_CURVE_PREVIEW_DELAY_DEFAULT_S = 3.6
 ROUTE_CURVE_PREVIEW_DELAY_MAX_S = 8.0
 ROUTE_GAP_SEARCH_MAX_M = 2000.0
 ROUTE_GAP_SPEED_MARGIN = 1.5
-_PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route-speed-profile")
-_PROJECTION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route-speed-projection")
+
+
+def _configure_route_worker():
+  # plannerd uses SCHED_FIFO on device. A worker inherits that policy, where
+  # changing nice alone has no effect. Only demote the calling worker thread.
+  if hasattr(os, "sched_setscheduler"):
+    try:
+      os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+      os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
+    except OSError:
+      cloudlog.exception("route_speed.worker_priority_failed")
+
+
+_PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route-speed-profile", initializer=_configure_route_worker)
+_PROJECTION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route-speed-projection", initializer=_configure_route_worker)
 
 
 def _build_profile_in_background(route: np.ndarray, v_cruise: float, annotations: MapboxMaxSpeed | None,
                                  osm: OsmLiveLimit | None, max_lateral_accel: float,
                                  curve_lookahead_factor: float) -> RouteSpeedProfile | None:
-  # Profile construction has a CPU-heavy Python braking-envelope pass. Keep it below
-  # real-time planner/model work so a newly selected route cannot starve the device.
-  try:
-    os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
-  except (AttributeError, OSError):
-    pass
-
   wall_start, cpu_start = time.perf_counter(), time.thread_time()
   profile = build_route_speed_profile(route, v_cruise, annotations, osm,
                                       max_lateral_accel=max_lateral_accel,
@@ -93,6 +100,7 @@ class RouteSpeedController:
       from openpilot.common.params import Params
       params = Params()
     self.params = params
+    self._geometry_future: Future | None = None
     self.route: np.ndarray | None = None
     self.route_id: str | None = None
     self.tracker: RouteTracker | None = None
@@ -102,6 +110,7 @@ class RouteSpeedController:
     self._last_target = RouteSpeedTarget(False)
     self._annotations: MapboxMaxSpeed | None = None
     self._annotations_read_at = 0.0
+    self._annotation_future: Future | None = None
     self._last_route_update = 0.0
     self._last_route_match_at = None
     self._last_route_match_speed = 0.0
@@ -127,6 +136,9 @@ class RouteSpeedController:
     self._route_enabled_cached = False
 
   def reset(self, status: str = "cleared") -> None:
+    if self._geometry_future is not None:
+      self._geometry_future.cancel()
+      self._geometry_future = None
     if self._profile_future is not None:
       self._profile_future.cancel()
     self.route = None
@@ -151,6 +163,7 @@ class RouteSpeedController:
     self._resolver_projection_request_key = None
     self._annotations = None
     self._annotations_read_at = 0.0
+    self._annotation_future = None
     self._last_route_update = 0.0
     self._last_route_match_at = None
     self._last_route_match_speed = 0.0
@@ -250,6 +263,7 @@ class RouteSpeedController:
       self.profile = None
     if self._profile_future is not None:
       self._profile_future.cancel()
+    self._annotation_future = None
     self._profile_request_route_id = self.route_id
     self._profile_request_cruise = v_cruise
     self._profile_request_curve_factor = curve_factor
@@ -262,9 +276,18 @@ class RouteSpeedController:
     self._resolver_projection_future = None
     self._resolver_projection_request_key = None
     self._profile_future = _PROFILE_EXECUTOR.submit(
-      _build_profile_in_background, self.route.copy(), v_cruise, self._annotations, osm,
+      self._build_with_limits, self.route_id, self.route, v_cruise, self._annotations, osm,
       MAX_LAT_ACCEL * curve_factor ** 2, curve_lookahead,
     )
+
+  def _build_with_limits(self, key, route, cruise, annotations, osm, accel, lookahead):
+    if annotations is None:
+      annotations = self._read_annotations(key)
+    return _build_profile_in_background(route, cruise, annotations, osm, accel, lookahead), annotations
+
+  def _load_limits(self, key, distances):
+    annotation = self._read_annotations(key)
+    return (annotation, associate_posted_limits(distances, annotation)) if annotation is not None else None
 
   def _project_resolver(self, key, context, projection_speed, policy, lookahead_down, offset_ms, lookahead_up,
                         offset_percent, limits_enabled, resolver_is_car_source):
@@ -301,11 +324,7 @@ class RouteSpeedController:
     if self._profile_request_route_id != self.route_id or self.route is None:
       return
     try:
-      self.profile = future.result()
-      # Annotations can arrive while the curve envelope is being built. Apply
-      # the newest posted limits here rather than scheduling another full build.
-      if self.profile is not None:
-        self.profile.posted = associate_posted_limits(self.profile.distances, self._annotations, self.profile.osm)
+      self.profile, self._annotations = future.result()
       self.v_cruise = self._profile_request_cruise
       self._profile_curve_factor = self._profile_request_curve_factor
       self._profile_curve_lookahead = self._profile_request_curve_lookahead
@@ -325,11 +344,25 @@ class RouteSpeedController:
     self._profile_request_curve_factor = None
     self._profile_request_curve_lookahead = None
 
-  def _refresh_profile_annotations(self, osm: OsmLiveLimit | None) -> None:
-    if self.profile is None:
+  def _refresh_profile_annotations(self, now: float) -> None:
+    if self.profile is None or self._annotations is not None or self._profile_future is not None:
       return
-    self.profile.osm = osm
-    self.profile.posted = associate_posted_limits(self.profile.distances, self._annotations, osm)
+    if self._annotation_future is None:
+      if now - self._annotations_read_at >= ROUTE_ANNOTATION_REFRESH_S:
+        self._annotations_read_at = now
+        self._annotation_future = _PROFILE_EXECUTOR.submit(self._load_limits, self.route_id, self.profile.distances)
+      return
+    if not self._annotation_future.done():
+      return
+    future, self._annotation_future = self._annotation_future, None
+    try:
+      result = future.result()
+    except Exception:
+      cloudlog.exception("route_speed.annotation_failed")
+      return
+    if result is None:
+      return
+    self._annotations, self.profile.posted = result
     self._resolver_projection_key = None
     self._resolver_projection_context = None
     self._resolver_projection = None
@@ -341,10 +374,10 @@ class RouteSpeedController:
   def update(self, nav_route, route_updated: bool, gps: tuple[float, float] | None, v_ego: float,
              v_cruise: float, osm: OsmLiveLimit | None = None,
              resolver_speed_ms: float | None = None, resolver_is_car_source: bool = False,
-             resolver_active: bool = False) -> RouteSpeedTarget:
+             resolver_active: bool = False, *, heartbeat: bool = False) -> RouteSpeedTarget:
     """Update from the current navRoute and GPS fix.
 
-    nav_route is (longitude, latitude) pairs.  route_updated says the planner received a fresh navRoute message.
+    nav_route is a RouteRequest or (longitude, latitude) pairs.  route_updated says the planner received a fresh navRoute message.
     """
     now = time.monotonic()
     self._refresh_settings(now)
@@ -352,41 +385,47 @@ class RouteSpeedController:
     curve_lookahead = self._curve_lookahead_cached
     curve_preview_delay = self._curve_preview_delay_cached
     route_enabled = self._route_enabled_cached
-    if route_updated:
+    if heartbeat or route_updated:
       self._last_route_update = now
+    if route_updated and isinstance(nav_route, RouteRequest):
+      # Stop using the previous route immediately. Snapshot reads, validation
+      # and tracker construction all run outside the planner loop.
+      self.reset("unavailable")
+      self._last_route_update = now
+      self.route_id = nav_route.key
+      self._geometry_future = _PROFILE_EXECUTOR.submit(nav_route.load)
+    elif route_updated:
       if nav_route is None or len(nav_route) < 2:
         self.reset("unavailable")
         return self._last_target
       new_route = np.asarray(nav_route, dtype=np.float64).reshape((-1, 2))
       new_id = route_id(new_route)
       if new_id != self.route_id:
+        self.reset()
+        self._last_route_update = now
         self.route = new_route
         self.route_id = new_id
         self.tracker = RouteTracker(new_route)
-        self._last_route_match_at = None
-        self._last_route_match_speed = 0.0
-        self._route_gap_max_speed = 0.0
-        self._annotations = self._read_annotations(new_id)
         self._annotations_read_at = now
         if route_enabled:
           self._build(v_cruise, osm, curve_factor, curve_lookahead)
-      elif route_enabled and self._profile_future is None and now >= self._profile_retry_after and (self.profile is None or self.v_cruise is None or
-                                             abs(self.v_cruise - v_cruise) > ROUTE_REBUILD_CRUISE_DELTA_MS):
-        self._build(v_cruise, osm, curve_factor, curve_lookahead,
-                    keep_current=self.profile is not None)
-      elif route_enabled and self._profile_future is not None and self._profile_request_cruise is not None and \
-          abs(self._profile_request_cruise - v_cruise) > ROUTE_REBUILD_CRUISE_DELTA_MS:
-        self._build(v_cruise, osm, curve_factor, curve_lookahead,
-                    keep_current=self.profile is not None)
 
-    if (self.route_id is not None and self._annotations is None and
-        now - self._annotations_read_at >= ROUTE_ANNOTATION_REFRESH_S):
+    if self._geometry_future is not None and self._geometry_future.done():
+      future, self._geometry_future = self._geometry_future, None
+      try:
+        self.tracker = future.result()
+      except Exception:
+        cloudlog.exception("route_speed.geometry_failed")
+      if self.tracker is None:
+        self.reset("unavailable")  # retry on the next heartbeat
+        return self._last_target
+      self.route = self.tracker.route
       self._annotations_read_at = now
-      annotations = self._read_annotations(self.route_id)
-      if annotations is not None:
-        self._annotations = annotations
-        if route_enabled:
-          self._refresh_profile_annotations(osm)
+
+    if (heartbeat or route_updated) and route_enabled and self.route is not None and now >= self._profile_retry_after:
+      requested = self._profile_request_cruise if self._profile_future is not None else self.v_cruise
+      if requested is not None and abs(requested - v_cruise) > ROUTE_REBUILD_CRUISE_DELTA_MS:
+        self._build(v_cruise, osm, curve_factor, curve_lookahead, keep_current=self.profile is not None)
 
     if (route_enabled and self.route is not None and self._profile_future is None and now >= self._profile_retry_after and
         (self._profile_curve_factor != curve_factor or self._profile_curve_lookahead != curve_lookahead)):
@@ -405,6 +444,8 @@ class RouteSpeedController:
       self._profile_request_curve_lookahead = None
 
     self._collect_profile()
+    if route_enabled:
+      self._refresh_profile_annotations(now)
 
     if self.profile is not None and now - self._last_route_update > ROUTE_STALE_S:
       self.reset("stale route")

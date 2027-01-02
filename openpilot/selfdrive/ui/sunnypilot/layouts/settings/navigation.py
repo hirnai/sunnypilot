@@ -177,9 +177,7 @@ class NavigationLayout(Widget):
     if self._error:
       return f"invalid coordinates — {self._error}"
     destination = get_destination(ui_state.params)
-    route = self._route_coordinates()
-    instruction_valid = self._instruction_valid()
-    status = self._route_status.update(destination, route, instruction_valid, time.monotonic())
+    status = self._route_status.update_from_messages(destination, ui_state.sm, time.monotonic())
     if self._search.message == DESTINATION_SET and status.state == RouteState.SET:
       self._destination_set_seen = True
     elif self._search.message == DESTINATION_SET and (self._destination_set_seen or
@@ -190,25 +188,6 @@ class NavigationLayout(Widget):
     if self._status_notice and status.state == RouteState.CLEARED:
       return self._status_notice
     return f"{status.message} · {status.detail}" if status.detail else status.message
-
-  @staticmethod
-  def _route_coordinates() -> tuple | None:
-    try:
-      if not ui_state.sm.valid.get("navRoute", False) or not ui_state.sm.alive.get("navRoute", False):
-        return None
-      message = ui_state.sm["navRoute"]
-      if len(message.coordinates) < 2:
-        return None
-      return tuple((c.longitude, c.latitude) for c in message.coordinates)
-    except (AttributeError, KeyError, TypeError):
-      return None
-
-  @staticmethod
-  def _instruction_valid() -> bool:
-    try:
-      return bool(ui_state.sm.valid.get("navInstruction", False) and ui_state.sm.alive.get("navInstruction", False))
-    except (AttributeError, KeyError, TypeError):
-      return False
 
   def _open_text_keyboard(self, title: str, current_text: str, on_confirm: Callable[[str], None],
                           min_text_size: int = 1) -> Keyboard:

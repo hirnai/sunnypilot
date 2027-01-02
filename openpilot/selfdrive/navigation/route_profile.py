@@ -86,6 +86,8 @@ def compute_curvature(coordinates: np.ndarray, distances: np.ndarray, window_m: 
     return curvature
   local = local_meters(coordinates, coordinates[0])
   half = max(1, int(round(window_m / max(float(np.median(np.diff(distances))), 1e-6) / 2)))
+  if n <= 2 * half:
+    return curvature
   incoming = local[half:n - half] - local[:n - 2 * half]
   outgoing = local[2 * half:] - local[half:n - half]
   ab = np.linalg.norm(incoming, axis=1)
@@ -105,7 +107,7 @@ def compute_curvature(coordinates: np.ndarray, distances: np.ndarray, window_m: 
     smooth_samples = max(3, int(round(CURVATURE_SMOOTHING_M / spacing)))
     if smooth_samples % 2 == 0:
       smooth_samples += 1
-    curvature = np.convolve(curvature, np.ones(smooth_samples) / smooth_samples, mode="same")
+    curvature = np.convolve(curvature, np.ones(smooth_samples) / smooth_samples, mode="full")[smooth_samples // 2:][:n]
   return curvature
 
 
@@ -476,14 +478,8 @@ def associate_posted_limits(distances: np.ndarray, annotation: MapboxMaxSpeed | 
   n = len(distances)
   if annotation is None or not annotation.available:
     return _empty_posted(n, "Mapbox maxspeed annotation was not returned; route-wide posted limits are unavailable.")
-  values = np.full(n, np.nan, dtype=np.float64)
-  end = annotation.distances_m
-  for i, d in enumerate(distances):
-    j = int(np.searchsorted(end, d, side="right"))
-    if j >= len(annotation.speeds_ms):
-      j = len(annotation.speeds_ms) - 1
-    if j >= 0:
-      values[i] = annotation.speeds_ms[j]
+  indices = np.searchsorted(annotation.distances_m, distances, side="right")
+  values = annotation.speeds_ms[np.minimum(indices, len(annotation.speeds_ms) - 1)]
   layer = PostedLimitLayer(values, MAPBOX_SOURCE, bool(np.any(np.isfinite(values))), bool(np.all(np.isfinite(values))),
                            "Mapbox route-wide maxspeed annotation." + (" Distances were scaled to the route length." if annotation.scaled else ""))
   return layer
@@ -525,7 +521,7 @@ class RouteSpeedProfile:
   def posted_at(self, distance: float) -> float | None:
     if not self.valid:
       return None
-    value = float(np.interp(distance, self.distances, np.where(np.isfinite(self.posted.values_ms), self.posted.values_ms, np.nan)))
+    value = float(np.interp(distance, self.distances, self.posted.values_ms))
     return value if np.isfinite(value) else None
 
   def osm_route_gaps(self) -> str:

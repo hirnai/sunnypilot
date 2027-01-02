@@ -202,6 +202,9 @@ def test_mapbox_annotations_are_reloaded_after_route_publication():
   controller = RouteSpeedController(params)
   with patch("openpilot.sunnypilot.selfdrive.controls.lib.route_speed.ROUTE_ANNOTATION_REFRESH_S", 0.0):
     controller.update(route, True, (0.0, 0.0), 10.0, 20.0)
+    if controller._profile_future is not None:
+      controller._profile_future.result(timeout=2)
+    controller.update(None, False, (0.0, 0.0), 10.0, 20.0)
     assert controller._annotations is None
     params.values["NavRouteSpeedLimits"] = {
       "source": "mapbox",
@@ -209,8 +212,12 @@ def test_mapbox_annotations_are_reloaded_after_route_publication():
       "distances_m": [0.0],
       "maxspeed_ms": [20.0],
     }
-    controller.update(None, False, (0.0, 0.0), 10.0, 20.0)
+    deadline = time.monotonic() + 2
+    while controller._annotations is None and time.monotonic() < deadline:
+      controller.update(None, False, (0.0, 0.0), 10.0, 20.0)
+      time.sleep(0.001)
     assert controller._annotations is not None
+    assert controller.profile.posted.available
 
 
 def test_route_target_is_the_minimum_of_curve_and_projected_resolver():
@@ -363,3 +370,30 @@ def test_map_data_priority_uses_mapbox_projection_without_a_live_limit():
   assert target.active
   assert target.resolver_target_ms == 50 / 3.6
   assert target.v_target <= 50 / 3.6
+
+
+def test_geometry_load_does_not_block_or_revive_cleared_route():
+  from threading import Event
+  from openpilot.selfdrive.navigation.route_cache import RouteRequest
+
+  started, release = Event(), Event()
+  route = np.array([[0.0, 0.0], [0.0, 0.01]])
+
+  def load():
+    started.set()
+    assert release.wait(2)
+    return RouteTracker(route)
+
+  controller = RouteSpeedController(NoParams())
+  with patch.object(RouteRequest, "load", side_effect=load):
+    try:
+      target = controller.update(RouteRequest(route_id(route), None), True, (0.0, 0.0), 10.0, 22.0)
+      assert not target.active and started.wait(1)
+      pending = controller._geometry_future
+      assert pending is not None and not pending.done()
+      controller.update(None, True, None, 10.0, 22.0)
+    finally:
+      release.set()
+    pending.result(timeout=2)
+    assert not controller.update(None, False, (0.0, 0.0), 10.0, 22.0).active
+    assert controller.route_id is None and controller.tracker is None
